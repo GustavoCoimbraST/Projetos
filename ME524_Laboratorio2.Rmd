@@ -1,0 +1,1404 @@
+---
+title: "Laboratório 02 - Modelo de Poisson Inflado em Zero: Estimação e Aplicação Prática"
+subtitle: "ME524 - Computação Aplicada à Estatística"
+author: 
+  - "Amanda Rehder Cedro - RA: 253507"
+  - "Gustavo Coimbra de Souza Teixeira - RA: 237599"
+  - "Nicole de Barros Silva - RA: 238935"
+  - "Pedro Galhardo Barbosa - RA: 277218"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+
+```{r}
+# PACOTES
+if (!requireNamespace("dplyr", quietly = TRUE)) {
+  install.packages("dplyr")
+}
+if (!requireNamespace("ggplot2", quietly = TRUE)) {
+  install.packages("ggplot2")
+}
+if (!requireNamespace("coda", quietly = TRUE)) {
+  install.packages("coda")
+}
+library(dplyr)
+library(ggplot2)
+library(coda)
+```
+
+# PARTE 1 - Otimização Numérica
+
+```{r}
+# Importacao dos dados
+dados <- read.csv("visitas_medicas.csv")
+
+# Conferir estrutura
+str(dados)
+head(dados)
+table(dados$perfil)
+
+# Conferir valores ausentes e negativos
+sum(is.na(dados$visitas))
+sum(dados$visitas < 0, na.rm = TRUE)
+
+# Perfis presentes
+unique(dados$perfil)
+```
+
+```{r}
+# LOG-VEROSSIMILHANCA ZIP
+
+loglik_zip <- function(y, p, lambda) {
+
+  # Verificacao do dominio
+  if (p <= 0 || p >= 1 || lambda <= 0) {
+    return(-Inf)
+  }
+
+  # Probabilidade de zero
+  prob_zero <- p + (1 - p) * exp(-lambda)
+
+  # Quantidade de zeros
+  n_zero <- sum(y == 0)
+
+  # Contribuicao das observacoes positivas
+  y_pos <- y[y > 0]
+
+  ll_zero <- n_zero * log(prob_zero)
+
+  ll_pos <- sum(
+    log1p(-p) +
+      dpois(y_pos, lambda, log = TRUE)
+  )
+
+  # Log-verossimilhanca total
+  ll_zero + ll_pos
+}
+
+```
+
+```{r}
+# REPARAMETRIZACAO
+
+transformar_parametros <- function(par) {
+
+  eta <- par[1]
+  xi  <- par[2]
+
+  p <- plogis(eta)
+  lambda <- exp(xi)
+
+  c(p = p, lambda = lambda)
+}
+```
+
+```{r}
+# ESTIMACAO VIA optim()
+
+
+# Função objetivo: negativa da log-verossimilhança na escala irrestrita (eta, xi),
+# necessária porque a função optim() do R realiza minimização por padrão
+
+neg_loglik_zip <- function(par, y) {
+
+  parametros <- transformar_parametros(par)
+
+  p <- parametros["p"]
+  lambda <- parametros["lambda"]
+
+  -loglik_zip(y, p, lambda)
+}
+
+# Função principal de estimação numérica: maximiza a log-verossimilhança usando
+# o algoritmo BFGS a partir de um vetor de valores iniciais na escala transformada
+
+estimar_optim <- function(y, inicio) {
+
+  resultado <- optim(
+    par = inicio,
+    fn = neg_loglik_zip,
+    y = y,
+    method = "BFGS",
+    control = list(
+      maxit = 10000,
+      reltol = 1e-12
+    )
+  )
+
+  parametros <- transformar_parametros(resultado$par)
+
+  # Retorna as estimativas transformadas, a log-verossimilhança máxima atingida
+  # (sinal invertido de volta), o código de convergência (0 indica sucesso) e o objeto completo
+  
+  list(
+    p = unname(parametros["p"]),
+    lambda = unname(parametros["lambda"]),
+    loglik = -resultado$value,
+    convergence = resultado$convergence,
+    message = resultado$message,
+    resultado = resultado
+  )
+}
+```
+
+```{r}
+# TESTE DE DIFERENTES INICIALIZACOES
+
+# Valores iniciais na escala transformada:
+# eta = logit(p)
+# xi  = log(lambda)
+
+inicializacoes <- list(
+  c(-2, log(0.5)),
+  c(-1, log(1)),
+  c(0, log(2)),
+  c(1, log(5)),
+  c(2, log(10))
+)
+
+testar_inicializacoes <- function(y) {
+
+  resultados <- lapply(
+    inicializacoes,
+    function(inicio) estimar_optim(y, inicio)
+  )
+
+  data.frame(
+    inicial = seq_along(resultados),
+    p = sapply(resultados, function(x) x$p),
+    lambda = sapply(resultados, function(x) x$lambda),
+    loglik = sapply(resultados, function(x) x$loglik),
+    convergence = sapply(
+      resultados,
+      function(x) x$convergence
+    )
+  )
+}
+```
+
+```{r}
+# ESTIMACAO POR PERFIL DE RISCO
+
+perfis <- c("baixo", "medio", "alto")
+
+resultados_optim <- list()
+testes_inicializacao <- list()
+
+for (perfil_atual in perfis) {
+
+  y <- dados$visitas[
+    dados$perfil == perfil_atual
+  ]
+
+  # Estimacao principal
+ resultados_optim[[perfil_atual]] <-
+  estimar_optim(
+    y,
+    inicio = if (perfil_atual == "alto") {
+      c(qlogis(0.05), log(4.805))
+    } else {
+      c(0, log(mean(y[y > 0])))
+    }
+  )
+ 
+  # Teste de diferentes inicializacoes
+  testes_inicializacao[[perfil_atual]] <-
+    testar_inicializacoes(y)
+}
+
+# Resultados principais
+tabela_optim <- data.frame(
+  perfil = perfis,
+  p = sapply(resultados_optim, function(x) x$p),
+  lambda = sapply(resultados_optim, function(x) x$lambda),
+  loglik = sapply(resultados_optim, function(x) x$loglik),
+  convergence = sapply(
+    resultados_optim,
+    function(x) x$convergence
+  )
+)
+
+knitr::kable(
+  tabela_optim,
+  digits = 6,
+  caption = "Estimativas de máxima verossimilhança via optim()"
+)
+```
+
+```{r}
+# Resultados das diferentes inicializacoes
+
+for (perfil_atual in perfis) {
+
+  cat("\nPerfil:", perfil_atual, "\n")
+
+  print(
+    knitr::kable(
+      testes_inicializacao[[perfil_atual]],
+      digits = 6
+    )
+  )
+}
+```
+
+```{r}
+# SCORES DO MODELO ZIP
+
+# Função que avalia o vetor de score U(p, lambda) = ∇l(p, lambda), composto pelas
+# derivadas parciais de primeira ordem da log-verossimilhança em relação a p e lambda
+
+score_zip <- function(y, p, lambda) {
+
+  n0 <- sum(y == 0)
+  nplus <- sum(y > 0)
+  Splus <- sum(y[y > 0])
+
+  A <- p + (1 - p) * exp(-lambda)
+
+  score_p <-
+    n0 * (1 - exp(-lambda)) / A -
+    nplus / (1 - p)
+
+  score_lambda <-
+    -n0 * (1 - p) * exp(-lambda) / A -
+    nplus + Splus / lambda
+
+  c(
+    score_p = score_p,
+    score_lambda = score_lambda
+  )
+}
+```
+
+```{r}
+# HESSIANA DA LOG-VEROSSIMILHANCA ZIP
+
+# CÁLCULO ANALÍTICO DA MATRIZ HESSIANA DA LOG-VEROSSIMILHANÇA ZIP
+
+# Função que avalia a matriz Hessiana H(p, lambda) = ∇²l(p, lambda) de segundas
+# derivadas parciais da log-verossimilhança observada no ponto (p, lambda)
+
+hessiana_zip <- function(y, p, lambda) {
+
+  n0 <- sum(y == 0)
+  nplus <- sum(y > 0)
+  Splus <- sum(y[y > 0])
+
+  e <- exp(-lambda)
+  A <- p + (1 - p) * e
+
+  h_pp <-
+    -n0 * (1 - e)^2 / A^2 -
+    nplus / (1 - p)^2
+
+  h_pl <-
+    n0 * (
+      e / A +
+        (1 - p) * (1 - e) * e / A^2
+    )
+
+  h_ll <-
+    n0 * (1 - p) * e / A -
+    n0 * (1 - p)^2 * e^2 / A^2 -
+    Splus / lambda^2
+
+  matrix(
+    c(h_pp, h_pl,
+      h_pl, h_ll),
+    nrow = 2,
+    byrow = TRUE,
+    dimnames = list(
+      c("p", "lambda"),
+      c("p", "lambda")
+    )
+  )
+}
+```
+
+```{r}
+# ANALISE DA HESSIANA
+# Função que avalia a matriz Hessiana H(p, lambda) em um ponto dado e diagnostica
+# sua curvatura local (autovalores, determinante e se é negativa definida)
+diagnostico_hessiana <- function(y, p, lambda) {
+
+  H <- hessiana_zip(y, p, lambda)
+
+  autovalores <- eigen(
+    H,
+    symmetric = TRUE
+  )$values
+
+  determinante <- det(H)
+  
+# Verifica se ambos os autovalores são estritamente negativos;
+  # caso verdadeiro, H é negativa definida, caracterizando um máximo local estrito
+  
+  negativa_definida <-
+    all(autovalores < 0)
+
+  list(
+    H = H,
+    autovalores = autovalores,
+    determinante = determinante,
+    negativa_definida = negativa_definida
+  )
+}
+
+# Exemplo para cada perfil usando optim()
+
+# Aplica o diagnóstico da Hessiana nas soluções de máxima verossimilhança
+# obtidas via optim() para cada um dos três perfis de risco
+
+for (perfil_atual in perfis) {
+
+  est <- resultados_optim[[perfil_atual]]
+
+  diag <- diagnostico_hessiana(
+    dados$visitas[dados$perfil == perfil_atual],
+    est$p,
+    est$lambda
+  )
+
+  cat("\nPerfil:", perfil_atual, "\n")
+  print(diag$H)
+  print(diag$autovalores)
+  print(diag$negativa_definida)
+}
+
+# HESSIANA NA SOLUCAO INTERIOR DO PERFIL ALTO
+
+y_alto <- dados$visitas[
+  dados$perfil == "alto"
+]
+
+diag_alto_interior <- diagnostico_hessiana(
+  y_alto,
+  p = 0.08110679,
+  lambda = 4.967933
+)
+
+diag_alto_interior$H
+diag_alto_interior$autovalores
+diag_alto_interior$negativa_definida
+```
+
+```{r}
+# NEWTON-RAPHSON COM BUSCA DE PASSO
+
+# IMPLEMENTAÇÃO DO MÉTODO DE NEWTON-RAPHSON COM BUSCA DE PASSO (LINE SEARCH)
+
+# Função que executa n_iter iterações do método de Newton-Raphson para maximizar
+# a log-verossimilhança do modelo ZIP a partir de um ponto inicial (p0, lambda0)
+
+
+newton_zip <- function(y, p0, lambda0, n_iter = 10) {
+# Inicializa os parâmetros com os valores iniciais fornecidos
+  p <- p0
+  lambda <- lambda0
+
+  # Cria um data.frame para armazenar o histórico de cada iteração (começando da 0):
+  # parâmetros, log-verossimilhança, norma euclidiana do score e tamanho do passo
+  
+  historico <- data.frame(
+    iteracao = 0,
+    p = p,
+    lambda = lambda,
+    loglik = loglik_zip(y, p, lambda),
+    score_norm = NA_real_,
+    passo = NA_real_
+  )
+# Loop principal das iterações de Newton-Raphson
+  for (k in 1:n_iter) {
+
+    # Calcula o vetor de score U (gradiente) e a matriz Hessiana H no ponto corrente
+    U <- score_zip(y, p, lambda)
+    H <- hessiana_zip(y, p, lambda)
+
+    # Resolve o sistema linear H * d = U para obter a direção de Newton d = H^(-1) U,
+    # evitando o cálculo explícito da inversa da Hessiana; captura erros numéricos
+    d <- tryCatch(
+      solve(H, U),
+      error = function(e) rep(NA_real_, 2)
+    )
+
+    # Interrompe o algoritmo caso a Hessiana seja singular ou mal condicionada
+    if (any(!is.finite(d))) {
+      warning("Hessiana singular ou mal condicionada.")
+      break
+    }
+
+    # Atualizacao de Newton
+    theta <- c(p, lambda)
+    theta_new <- theta - d
+
+    # Busca de passo para preservar dominio
+    alpha <- 1
+    aceito <- FALSE
+
+    ll_atual <- loglik_zip(y, p, lambda)
+        # Tenta até 30 reduções sucessivas do tamanho do passo pela metade
+    for (j in 1:30) {
+        # Calcula a proposta ajustada pelo fator de passo alpha
+      proposta <- theta - alpha * d
+
+      p_prop <- proposta[1]
+      lambda_prop <- proposta[2]
+        # Verifica se os parâmetros propostos respeitam as restrições de domínio
+      if (
+        p_prop > 0 && p_prop < 1 &&
+        lambda_prop > 0
+      ) {
+          # Avalia a log-verossimilhança no ponto proposto
+        ll_prop <- loglik_zip(
+          y, p_prop, lambda_prop
+        )
+
+        # Aceitar apenas se melhorar a loglik
+        if (is.finite(ll_prop) && ll_prop >= ll_atual) {
+          aceito <- TRUE
+          break
+        }
+      }
+
+      alpha <- alpha / 2
+    }
+
+    if (!aceito) {
+      warning("Busca de passo nao encontrou atualizacao.")
+      break
+    }
+
+    # Atualizar parametros
+    p <- p_prop
+    lambda <- lambda_prop
+
+    # Registrar iteracao
+    historico <- rbind(
+      historico,
+      data.frame(
+        iteracao = k,
+        p = p,
+        lambda = lambda,
+        loglik = ll_prop,
+        score_norm = sqrt(sum(
+          score_zip(y, p, lambda)^2
+        )),
+        passo = alpha
+      )
+    )
+  }
+
+  historico
+}
+```
+
+```{r}
+# Reunir resultados das diferentes inicializacoes
+
+tabela_inicializacoes <- do.call(
+  rbind,
+  lapply(perfis, function(perfil_atual) {
+
+    tabela <- testes_inicializacao[[perfil_atual]]
+
+    tabela$perfil <- perfil_atual
+
+    tabela
+  })
+)
+
+knitr::kable(
+  tabela_inicializacoes,
+  digits = 6,
+  caption = "Resultados para diferentes inicializacoes do optim()"
+)
+```
+
+```{r}
+
+# APLICAÇÃO DO MÉTODO DE NEWTON-RAPHSON POR PERFIL DE RISCO
+
+# Inicializa uma lista vazia para armazenar o histórico iterativo de cada perfil
+
+resultados_newton <- list()
+
+# Pontos iniciais independentes do optim()
+inicios_newton <- list(
+  baixo = c(p = 0.45, lambda = 1.336),
+  medio = c(p = 0.20, lambda = 2.703),
+  alto  = c(p = 0.10, lambda = 4.500)
+)
+# Executa o algoritmo de Newton-Raphson separadamente para cada perfil ("baixo", "medio", "alto")
+for (perfil_atual in perfis) {
+
+  y <- dados$visitas[
+    dados$perfil == perfil_atual
+  ]
+# Recupera o par de valores iniciais (p0, lambda0) definido para o perfil atual
+  inicio <- inicios_newton[[perfil_atual]]
+# Roda 10 iterações do método de Newton-Raphson com busca de passo (line search)
+  # e armazena o histórico completo (estimativas, log-verossimilhança, norma do score e passo)
+  resultados_newton[[perfil_atual]] <-
+    newton_zip(
+      y,
+      p0 = inicio["p"],
+      lambda0 = inicio["lambda"],
+      n_iter = 10
+    )
+}
+
+# Exibe as tabelas com o histórico completo das 10 iterações para cada perfil,
+# permitindo acompanhar a evolução das estimativas, a queda da norma do score
+# e o aumento da log-verossimilhança
+
+for (perfil_atual in perfis) {
+
+  cat("\nPerfil:", perfil_atual, "\n")
+
+  print(
+    knitr::kable(
+      resultados_newton[[perfil_atual]],
+      digits = 8
+    )
+  )
+}
+```
+
+```{r}
+# COMPARAÇÃO ENTRE OS MÉTODOS optim() E NEWTON-RAPHSON
+
+# Percorre cada perfil de risco ("baixo", "medio", "alto") e reúne os resultados
+# finais dos dois métodos em uma única tabela para comparação direta
+comparacao_newton <- do.call(
+  rbind,
+  lapply(perfis, function(perfil_atual) {
+# Recupera o histórico de iterações do método de Newton-Raphson e extrai a última linha
+    # (correspondente às estimativas finais após o término das iterações)
+    hist <- resultados_newton[[perfil_atual]]
+    ultima <- hist[nrow(hist), ]
+# Recupera as estimativas de referência obtidas via optim() (soluções de maior log-verossimilhança)
+    est <- resultados_optim[[perfil_atual]]
+# Organiza lado a lado o número de iterações realizadas (excluindo a iteração 0),
+    # as estimativas de p e lambda e a log-verossimilhança final de cada método,
+    # permitindo verificar a concordância entre as duas abordagens
+    data.frame(
+      perfil = perfil_atual,
+      iteracoes = nrow(hist) - 1,
+      p_optim = est$p,
+      lambda_optim = est$lambda,
+      p_newton = ultima$p,
+      lambda_newton = ultima$lambda,
+      loglik_optim = est$loglik,
+      loglik_newton = ultima$loglik
+    )
+  })
+)
+
+knitr::kable(
+  comparacao_newton,
+  digits = 8,
+  caption = "Comparacao entre optim() e Newton-Raphson"
+)
+```
+
+```{r}
+# GRÁFICO DA EVOLUÇÃO DA LOG-VEROSSIMILHANÇA NO MÉTODO DE NEWTON-RAPHSON
+
+# Percorre cada perfil de risco ("baixo", "medio", "alto") para gerar
+# o gráfico de convergência da função objetivo ao longo das iterações
+for (perfil_atual in perfis) {
+# Recupera o histórico de iterações (parâmetros e log-verossimilhança) do perfil atual
+  hist <- resultados_newton[[perfil_atual]]
+# Constrói e exibe o gráfico da log-verossimilhança por iteração (linhas e pontos),
+  # permitindo acompanhar o progresso do algoritmo e verificar a rápida estabilização
+  # da função objetivo durante o procedimento iterativo
+  p <- ggplot(hist, aes(x = iteracao, y = loglik)) +
+      geom_line() +
+      geom_point() +
+      labs(
+        title = paste(
+          "Newton-Raphson - Perfil",
+          perfil_atual
+        ),
+        x = "Iteracao",
+        y = "Log-verossimilhanca"
+      ) +
+      theme_minimal()
+  print(p)
+  
+ # Salva a figura em alta resolução   
+  ggsave(
+    filename = paste0("newton_raphson_", perfil_atual, ".png"),
+    plot = p,
+    width = 7, height = 4.5, dpi = 300
+  )
+}
+
+```
+
+# PARTE 2 - Algoritmo EM
+
+
+```{r}
+# IMPLEMENTAÇÃO DO ALGORITMO EM PARA O MODELO ZIP
+
+# Passo E (Expectation): calcula os pesos w_i = E[Z_i | y_i, p, lambda], isto é,
+# a probabilidade a posteriori de o cliente i ser um zero estrutural:
+#   - Se y_i > 0: w_i = 0, pois um cliente com consultas positivas não pode ser zero estrutural;
+#   - Se y_i = 0: w_i = p / (p + (1 - p) * exp(-lambda)), obtido pelo Teorema de Bayes.
+passo_E <- function(y, p, lambda) {
+
+  w <- numeric(length(y))
+  w[y == 0] <- p / (p + (1 - p) * exp(-lambda))
+
+  w
+}
+
+# Passo M (Maximization): maximiza a função Q em forma fechada:
+#   - Atualiza p pela média dos pesos w_i (proporção esperada de zeros estruturais);
+#   - Atualiza lambda pela média das contagens ponderada por (1 - w_i), restringindo
+#     a taxa apenas aos clientes susceptíveis a realizar consultas.
+
+# Passo M: atualizacoes em forma fechada
+passo_M <- function(y, w) {
+
+  p_novo <- mean(w)
+  lambda_novo <- sum((1 - w) * y) / sum(1 - w)
+
+  c(p = p_novo, lambda = lambda_novo)
+}
+# Função principal do algoritmo EM: alterna iterativamente os passos E e M a partir
+# de um ponto inicial (p0, lambda0) até atingir a tolerância ou o limite de iterações
+em_zip <- function(y, p0, lambda0,
+                   tol = 1e-10, max_iter = 10000) {
+# Inicializa os parâmetros e avalia a log-verossimilhança observada no ponto inicial
+  p <- p0
+  lambda <- lambda0
+
+  ll <- loglik_zip(y, p, lambda)
+# Cria um data.frame para armazenar o histórico de p, lambda e da log-verossimilhança
+  # em cada iteração (começando pela iteração 0)
+  historico <- data.frame(
+    iteracao = 0,
+    p = p,
+    lambda = lambda,
+    loglik = ll
+  )
+
+  convergiu <- FALSE
+# Loop iterativo do algoritmo EM
+  for (t in 1:max_iter) {
+
+    # Passo E: calcula os pesos atuais w_i com base nas estimativas correntes
+    w <- passo_E(y, p, lambda)
+
+    # Passo M: atualiza p e lambda pelas expressões analíticas fechadas
+    novo <- passo_M(y, w)
+    p <- novo["p"]
+    lambda <- novo["lambda"]
+# Avalia a nova log-verossimilhança observada após a atualização
+    ll_novo <- loglik_zip(y, p, lambda)
+# Registra os valores desta iteração no histórico
+    historico <- rbind(
+      historico,
+      data.frame(
+        iteracao = t,
+        p = unname(p),
+        lambda = unname(lambda),
+        loglik = ll_novo
+      )
+    )
+
+    # Critério de parada: interrompe o algoritmo quando a variação absoluta
+    # da log-verossimilhança entre duas iterações consecutivas for menor que tol
+    if (abs(ll_novo - ll) < tol) {
+      convergiu <- TRUE
+      break
+    }
+# Atualiza o valor de referência da log-verossimilhança para a próxima iteração
+    ll <- ll_novo
+  }
+# Retorna as estimativas finais, a log-verossimilhança máxima, o número de iterações,
+  # o indicador lógico de convergência e o histórico completo da trajetória
+  list(
+    p = unname(p),
+    lambda = unname(lambda),
+    loglik = ll_novo,
+    iteracoes = t,
+    convergiu = convergiu,
+    historico = historico
+  )
+}
+```
+
+
+```{r}
+
+# APLICAÇÃO DO ALGORITMO EM POR PERFIL DE RISCO
+
+# Inicializa uma lista vazia para armazenar os resultados de cada perfil
+
+resultados_em <- list()
+
+# Aplica o algoritmo EM separadamente a cada perfil de risco ("baixo", "medio" e "alto")
+for (perfil_atual in perfis) {
+
+  # Filtra o vetor de contagens de consultas médicas correspondente ao perfil atual
+  
+  y <- dados$visitas[dados$perfil == perfil_atual]
+
+  # Executa a estimação partindo do ponto inicial principal:
+  # p0 = 0,5 e lambda0 igual à média das contagens estritamente positivas do perfil
+  
+  resultados_em[[perfil_atual]] <- em_zip(
+    y,
+    p0 = 0.5,
+    lambda0 = mean(y[y > 0])
+  )
+}
+
+# Resume os resultados principais em uma tabela com as estimativas finais de p e lambda,
+# a log-verossimilhança observada na convergência, o total de iterações realizadas
+# e o indicador lógico confirmando se o critério de parada foi atingido
+
+tabela_em <- data.frame(
+  perfil = perfis,
+  p = sapply(resultados_em, function(x) x$p),
+  lambda = sapply(resultados_em, function(x) x$lambda),
+  loglik = sapply(resultados_em, function(x) x$loglik),
+  iteracoes = sapply(resultados_em, function(x) x$iteracoes),
+  convergiu = sapply(resultados_em, function(x) x$convergiu)
+)
+# Exibe a tabela formatada com 6 casas decimais
+knitr::kable(
+  tabela_em,
+  digits = 6,
+  caption = "Estimativas de máxima verossimilhança via algoritmo EM"
+)
+```
+
+
+```{r}
+# VERIFICACOES DE CONVERGENCIA
+
+# VERIFICAÇÕES DE CONVERGÊNCIA DO ALGORITMO EM
+
+# 1) Verificação da monotonicidade da log-verossimilhança observada
+# Confere se a log-verossimilhança observada é não decrescente ao longo de todas
+# as iterações em cada perfil (com tolerância numérica de -1e-10), confirmando
+# numericamente essa propriedade teórica do algoritmo EM
+
+monotonia <- sapply(perfis, function(perfil_atual) {
+  all(diff(resultados_em[[perfil_atual]]$historico$loglik) >= -1e-10)
+})
+names(monotonia) <- perfis
+monotonia
+
+# 2) Avaliação da sensibilidade aos valores iniciais (p0, lambda0)
+# Define cinco pontos iniciais distintos, cobrindo desde proporções baixas de
+# zeros estruturais com taxa pequena até proporções altas com taxa grande
+
+inicios_em <- list(
+  c(0.05, 0.5),
+  c(0.2, 1),
+  c(0.5, 3),
+  c(0.8, 6),
+  c(0.95, 10)
+)
+
+testes_em <- list()
+
+# Executa o EM a partir de cada um dos cinco pontos iniciais para cada perfil de risco,
+# checando se todos convergem para as mesmas estimativas e para a mesma log-verossimilhança
+# (ou seja, se o resultado final não depende da inicialização)
+
+for (perfil_atual in perfis) {
+  # Filtra as contagens de visitas do perfil atual
+  y <- dados$visitas[dados$perfil == perfil_atual]
+  # Roda o algoritmo EM para cada combinação de (p0, lambda0)
+  res <- lapply(inicios_em, function(ini) {
+    em_zip(y, p0 = ini[1], lambda0 = ini[2])
+  })
+
+  # Armazena os pontos iniciais, as estimativas finais, a log-verossimilhança e o
+  # número de iterações necessárias até a convergência para o perfil atual
+  
+  testes_em[[perfil_atual]] <- data.frame(
+    perfil = perfil_atual,
+    p0 = sapply(inicios_em, `[`, 1),
+    lambda0 = sapply(inicios_em, `[`, 2),
+    p = sapply(res, function(x) x$p),
+    lambda = sapply(res, function(x) x$lambda),
+    loglik = sapply(res, function(x) x$loglik),
+    iteracoes = sapply(res, function(x) x$iteracoes)
+  )
+}
+# Empilha os resultados dos três perfis em uma única tabela
+tabela_testes_em <- do.call(rbind, testes_em)
+# Exibe a tabela formatada com 6 casas decimais
+knitr::kable(
+  tabela_testes_em,
+  digits = 6,
+  caption = "EM com diferentes inicializacoes"
+)
+```
+
+
+```{r}
+# GRAFICO DA LOG-VEROSSIMILHANCA OBSERVADA AO LONGO DAS ITERACOES
+
+# 1) Evolução da log-verossimilhança observada por perfil
+# Para cada perfil de risco, construímos o gráfico da log-verossimilhança observada
+# em função da iteração, permitindo verificar que ela cresce monotonicamente
+# e se estabiliza ao atingir o máximo
+
+for (perfil_atual in perfis) {
+# Extrai o histórico de iterações do perfil atual
+  hist <- resultados_em[[perfil_atual]]$historico
+# Constrói o gráfico de linha com pontos marcando cada iteração
+  g <- ggplot(hist, aes(x = iteracao, y = loglik)) +
+    geom_line() +
+    geom_point(size = 0.8) +
+    labs(
+      title = paste("Algoritmo EM - Perfil", perfil_atual),
+      x = "Iteracao",
+      y = "Log-verossimilhanca observada"
+    ) +
+    theme_minimal()
+
+  print(g)
+# Salva a figura em alta resolução (em_loglik_baixo.png, em_loglik_medio.png, em_loglik_alto.png)
+  ggsave(
+    filename = paste0("em_loglik_", perfil_atual, ".png"),
+    plot = g,
+    width = 6, height = 4, dpi = 300
+  )
+}
+
+# 2) Distância até a log-verossimilhança máxima (em escala logarítmica)
+# Reúne os históricos dos três perfis e calcula, em cada iteração, a diferença entre
+# a log-verossimilhança máxima atingida e o valor corrente (usando piso de 1e-16 para
+# evitar log(0) na última iteração e permitir o uso da escala logarítmica)
+hist_todos <- do.call(rbind, lapply(perfis, function(perfil_atual) {
+  h <- resultados_em[[perfil_atual]]$historico
+  h$perfil <- perfil_atual
+  h$dist <- pmax(max(h$loglik) - h$loglik, 1e-16)
+  h
+}))
+# Plota as curvas dos três perfis juntas com eixo vertical em escala log10,
+# permitindo avaliar a velocidade de convergência linear do EM e comparar os perfis
+g_dist <- ggplot(hist_todos, aes(x = iteracao, y = dist, color = perfil)) +
+  geom_line() +
+  scale_y_log10() +
+  labs(
+    title = "Convergencia do EM: distancia ate a loglik maxima",
+    x = "Iteracao",
+    y = "max(loglik) - loglik (escala log)"
+  ) +
+  theme_minimal()
+
+print(g_dist)
+
+# Salva o gráfico comparativo de convergência (em_distancia.png)
+ggsave(
+  filename = "em_distancia.png",
+  plot = g_dist,
+  width = 7, height = 4.5, dpi = 300
+)
+```
+
+```{r}
+# COMPARACAO EM x optim()
+
+# Percorre cada perfil de risco ("baixo", "medio", "alto") e empilha os resultados
+# em uma única tabela para comparar lado a lado os dois métodos
+
+comparacao_em <- do.call(rbind, lapply(perfis, function(perfil_atual) {
+# Recupera os resultados obtidos pelo algoritmo EM (Parte 2) e via optim() (Parte 1)
+  em <- resultados_em[[perfil_atual]]
+  op <- resultados_optim[[perfil_atual]]
+
+# Organiza lado a lado as estimativas de p, lambda e a log-verossimilhança final,
+  # além do número de iterações do EM, para verificar se ambos convergiram para o
+  # mesmo máximo até a tolerância numérica (validando as duas implementações)  
+  
+  data.frame(
+    perfil = perfil_atual,
+    p_em = em$p,
+    p_optim = op$p,
+    lambda_em = em$lambda,
+    lambda_optim = op$lambda,
+    loglik_em = em$loglik,
+    loglik_optim = op$loglik,
+    iteracoes_em = em$iteracoes
+  )
+}))
+# Exibe a tabela comparativa formatada com 6 casas decimais
+knitr::kable(
+  comparacao_em,
+  digits = 6,
+  caption = "Comparacao entre EM e optim()"
+)
+```
+
+# PARTE 3 - Amostrador de Gibbs
+
+
+## Questão 6
+
+```{r}
+# AMOSTRADOR DE GIBBS PARA O MODELO ZIP
+
+gibbs_zip <- function(y, n_iter = 12000, burn_in = 2000,
+                      p_ini = 0.5, lambda_ini = NULL) {
+  n <- length(y)
+  zeros <- (y == 0)
+
+  # Ponto inicial de lambda: média das contagens positivas (com proteção)
+  if (is.null(lambda_ini)) {
+    lambda_ini <- if (any(y > 0)) mean(y[y > 0]) else 1
+  }
+
+  p <- p_ini
+  lambda <- lambda_ini
+  cadeia <- matrix(NA_real_, nrow = n_iter, ncol = 2,
+                   dimnames = list(NULL, c("p", "lambda")))
+
+  for (it in seq_len(n_iter)) {
+    # Passo A: Z_i | resto (só pode ser 1 quando y_i = 0)
+    prob_z1 <- p / (p + (1 - p) * exp(-lambda))
+    z <- zeros * rbinom(n, size = 1, prob = prob_z1)
+    s <- sum(z)
+
+    # Passo B: p | z
+    p <- rbeta(1, shape1 = 1 + s, shape2 = 1 + n - s)
+
+    # Passo C: lambda | y, z  (taxa = 0.01 + n0)
+    lambda <- rgamma(1, shape = 1 + sum(y[z == 0]), rate = 0.01 + (n - s))
+
+    cadeia[it, ] <- c(p, lambda)
+  }
+
+  # Burn-in só entra no resumo; a cadeia completa é devolvida para a Questão 7
+  uteis  <- cadeia[(burn_in + 1):n_iter, , drop = FALSE]
+  resumo <- t(apply(uteis, 2, quantile, probs = c(0.025, 0.5, 0.975)))
+
+  list(resumo = resumo, cadeia = cadeia, burn_in = burn_in)
+}
+```
+
+```{r}
+# ESTIMACAO BAYESIANA VIA GIBBS POR PERFIL
+
+set.seed(524)
+
+# Garante que nenhum perfil ficou vazio por erro de rótulo
+stopifnot(all(perfis %in% dados$perfil))
+
+res <- lapply(perfis, function(pf) gibbs_zip(dados$visitas[dados$perfil == pf]))
+names(res) <- perfis
+
+# Tabela única: perfil x parâmetro
+tabela_gibbs <- do.call(rbind, lapply(perfis, function(pf) {
+  r <- res[[pf]]$resumo
+  data.frame(perfil = pf, parametro = rownames(r),
+             inf_2.5 = r[, 1], mediana = r[, 2], sup_97.5 = r[, 3],
+             row.names = NULL)
+}))
+
+tabela_gibbs
+```
+
+## Questão 7
+
+```{r}
+# DIAGNOSTICOS DE CONVERGENCIA DO AMOSTRADOR DE GIBBS
+
+# Checagem de dependências
+stopifnot(exists("gibbs_zip"), exists("dados"), exists("perfis"))
+
+set.seed(524)
+
+inicios <- list(c(0.05, 0.5), c(0.50, 3), c(0.95, 10))
+cores   <- adjustcolor(c("#1b9e77", "#d95f02", "#7570b3"), alpha.f = 0.6)
+
+res_multi <- lapply(perfis, function(pf) {
+  y <- dados$visitas[dados$perfil == pf]
+  lapply(inicios, function(ini) gibbs_zip(y, p_ini = ini[1], lambda_ini = ini[2]))
+})
+names(res_multi) <- perfis
+
+# Função auxiliar: trace plot de um perfil e parâmetro, num intervalo de iterações
+trace_plot <- function(pf, par_nome, iters, marcar_burnin = FALSE) {
+  cadeias <- lapply(res_multi[[pf]], function(r) r$cadeia[iters, par_nome])
+  plot(NA, xlim = range(iters), ylim = range(unlist(cadeias)),
+       xlab = "Iteração", ylab = par_nome, main = paste(par_nome, "-", pf))
+  for (k in seq_along(cadeias)) lines(iters, cadeias[[k]], col = cores[k])
+  if (marcar_burnin) abline(v = 2000, lty = 2)
+}
+
+# 1) Cadeia completa (burn-in marcado pela linha tracejada)
+par(mfrow = c(3, 2), mar = c(4, 4, 2.5, 1))
+for (pf in perfis) for (pn in c("p", "lambda")) trace_plot(pf, pn, 1:12000, TRUE)
+
+# 2) Zoom nas primeiras 100 iterações: aqui os pontos iniciais dispersos aparecem
+par(mfrow = c(3, 2), mar = c(4, 4, 2.5, 1))
+for (pf in perfis) for (pn in c("p", "lambda")) trace_plot(pf, pn, 1:100)
+par(mfrow = c(1, 1))
+
+# 3) Diagnósticos (pós-burn-in). ESS é a soma das 3 cadeias: nominal = 30.000
+diagnosticos <- do.call(rbind, lapply(perfis, function(pf) {
+  mcmc_list <- mcmc.list(lapply(res_multi[[pf]], function(r)
+    mcmc(r$cadeia[(r$burn_in + 1):nrow(r$cadeia), ])))
+  rhat <- gelman.diag(mcmc_list, autoburnin = FALSE)$psrf[, 1]
+  ess  <- effectiveSize(mcmc_list)
+  data.frame(perfil = pf, parametro = names(rhat),
+             Rhat = round(rhat, 3), ESS = round(ess),
+             ESS_por_cadeia = round(ess / 3), row.names = NULL)
+}))
+diagnosticos
+
+# 4) ACF de uma cadeia por perfil
+par(mfrow = c(3, 2), mar = c(4, 4, 2.5, 1))
+for (pf in perfis) {
+  r <- res_multi[[pf]][[1]]
+  uteis <- r$cadeia[(r$burn_in + 1):nrow(r$cadeia), ]
+  acf(uteis[, "p"],      main = paste("ACF de p -", pf))
+  acf(uteis[, "lambda"], main = paste("ACF de lambda -", pf))
+}
+par(mfrow = c(1, 1))
+```
+
+
+
+
+
+
+
+
+## Questão 8 - Comparação Final entre Abordagem Bayesiana e Máxima Verossimilhança
+
+Nesta etapa, reunimos lado a lado as estimativas pontuais de máxima verossimilhança obtidas via `optim()` (Parte 1) e via algoritmo EM (Parte 2) com a mediana *a posteriori* e os intervalos de credibilidade de 95% obtidos pelo amostrador de Gibbs (Parte 3), avaliando a coerência numérica e inferencial entre os três métodos.
+```{r}
+# QUESTAO 8 - COMPARACAO FINAL: GIBBS SAMPLER vs. EM vs. optim()
+
+# 1) Montar tabela unica consolidando os tres metodos por perfil e parametro
+comparacao_final_p3 <- do.call(rbind, lapply(perfis, function(pf) {
+  
+  # Extrair resumo Bayesiano (Gibbs) do perfil atual
+  sub_gibbs <- tabela_gibbs[tabela_gibbs$perfil == pf, ]
+  
+  # Estimativas de Maxima Verossimilhanca (optim e EM)
+  est_opt <- c(p = resultados_optim[[pf]]$p, lambda = resultados_optim[[pf]]$lambda)
+  est_em  <- c(p = resultados_em[[pf]]$p,    lambda = resultados_em[[pf]]$lambda)
+  
+  data.frame(
+    perfil = pf,
+    parametro = sub_gibbs$parametro,
+    optim_EMV = est_opt[sub_gibbs$parametro],
+    EM_EMV = est_em[sub_gibbs$parametro],
+    Gibbs_mediana = sub_gibbs$mediana,
+    IC95_inf = sub_gibbs$inf_2.5,
+    IC95_sup = sub_gibbs$sup_97.5,
+    EMV_dentro_IC95 = (est_opt[sub_gibbs$parametro] >= sub_gibbs$inf_2.5) &
+                      (est_opt[sub_gibbs$parametro] <= sub_gibbs$sup_97.5),
+    dif_abs_Gibbs_EMV = abs(sub_gibbs$mediana - est_opt[sub_gibbs$parametro]),
+    row.names = NULL
+  )
+}))
+
+# Exibir tabela comparativa formatada
+knitr::kable(
+  comparacao_final_p3,
+  digits = c(0, 0, 6, 6, 6, 6, 6, 0, 6),
+  col.names = c(
+    "Perfil",
+    "Parâmetro",
+    "optim() (EMV)",
+    "EM (EMV)",
+    "Gibbs (Mediana)",
+    "IC 95% Inf.",
+    "IC 95% Sup.",
+    "EMV no IC 95%?",
+    "|Mediana - EMV|"
+  ),
+  caption = "Comparação final entre estimativas de máxima verossimilhança (optim e EM) e inferência Bayesiana (Gibbs Sampler)"
+)
+
+# 2) Grafico comparativo (Intervalos de Credibilidade a 95% + Estimativas Pontuais)
+# Preparar dados em formato longo para sobrepor os pontos dos tres metodos
+pontos_metodos <- rbind(
+  data.frame(
+    perfil = comparacao_final_p3$perfil,
+    parametro = comparacao_final_p3$parametro,
+    metodo = "optim() (EMV)",
+    estimativa = comparacao_final_p3$optim_EMV
+  ),
+  data.frame(
+    perfil = comparacao_final_p3$perfil,
+    parametro = comparacao_final_p3$parametro,
+    metodo = "Algoritmo EM (EMV)",
+    estimativa = comparacao_final_p3$EM_EMV
+  ),
+  data.frame(
+    perfil = comparacao_final_p3$perfil,
+    parametro = comparacao_final_p3$parametro,
+    metodo = "Gibbs (Mediana)",
+    estimativa = comparacao_final_p3$Gibbs_mediana
+  )
+)
+
+# Ordenar perfis logicamente no grafico
+comparacao_final_p3$perfil <- factor(comparacao_final_p3$perfil, levels = c("baixo", "medio", "alto"))
+pontos_metodos$perfil      <- factor(pontos_metodos$perfil, levels = c("baixo", "medio", "alto"))
+
+g_comp_final <- ggplot() +
+  # Intervalo de credibilidade de 95% (Gibbs)
+  geom_errorbar(
+    data = comparacao_final_p3,
+    aes(y = perfil, xmin = IC95_inf, xmax = IC95_sup),
+    orientation = "y",
+    width = 0.2,
+    linewidth = 0.8,
+    color = "gray40"
+  ) +
+  # Estimativas pontuais dos tres metodos
+  geom_point(
+    data = pontos_metodos,
+    aes(x = estimativa, y = perfil, color = metodo, shape = metodo),
+    size = 3,
+    position = position_dodge(width = 0.25)
+  ) +
+  facet_wrap(~ parametro, scales = "free_x") +
+labs(
+    title = "Comparação entre Estimativas Frequentistas (EMV)\ne Bayesianas (Gibbs Sampler)",
+    subtitle = "Barras horizontais representam os Intervalos de Credibilidade\nde 95% a posteriori",
+    x = "Valor Estimado",
+    y = "Perfil de Risco",
+    color = "Método",
+    shape = "Método"
+  ) +
+  theme_minimal() +
+  theme(
+    legend.position = "bottom",
+    plot.title = element_text(size = 12, face = "bold"),
+    plot.subtitle = element_text(size = 10)
+  )
+
+print(g_comp_final)
+```
+
+
+# PARTE 4 - Aplicação Prática
+
+## Questão 9 - Derivação do Valor Esperado $\mathbb{E}[Y]$
+
+Utilizando a representação de mistura do modelo ZIP com a variável latente $Z_i \sim \text{Bernoulli}(p)$, sabemos que:
+
+- Se $Z_i = 1$ (ocorre com probabilidade $p$), o cliente pertence ao grupo de zeros estruturais, de modo que $Y_i = 0$ deterministicamente e $\mathbb{E}[Y_i \mid Z_i = 1] = 0$.
+- Se $Z_i = 0$ (ocorre com probabilidade $1 - p$), o número de consultas segue uma distribuição $\text{Poisson}(\lambda)$, logo $\mathbb{E}[Y_i \mid Z_i = 0] = \lambda$.
+
+Pela Lei da Esperança Iterada, temos:
+
+$$\mathbb{E}[Y_i] = \mathbb{E}\big[\mathbb{E}[Y_i \mid Z_i]\big] = \mathbb{E}[Y_i \mid Z_i = 1]\mathbb{P}(Z_i = 1) + \mathbb{E}[Y_i \mid Z_i = 0]\mathbb{P}(Z_i = 0)$$
+
+$$\mathbb{E}[Y_i] = 0 \cdot p + \lambda \cdot (1 - p) = (1 - p)\lambda$$
+
+Como cada consulta gera um custo de $\text{R\$ } 250{,}00$ para o plano e deseja-se um lucro médio anual de $\text{R\$ } 100{,}00$ por cliente, o valor anual $V$ a ser cobrado é dado por:
+
+$$V = 250 \cdot \mathbb{E}[Y] + 100 = 250(1 - p)\lambda + 100$$
+
+
+## Questão 10 - Cálculo do Valor Anual Cobrado por Perfil
+
+Nesta etapa, implementamos a função de precificação baseada na fórmula derivada na Questão 9 ($V = 250(1 - p)\lambda + 100$) e a aplicamos às estimativas de $p$ e $\lambda$ obtidas pelos três métodos: máxima verossimilhança via `optim()`, algoritmo EM e inferência Bayesiana via Gibbs Sampler (utilizando a mediana a posteriori). Também calculamos o intervalo de credibilidade de 95% para o valor anual a partir das amostras pós-*burn-in* da cadeia de Markov.
+
+```{r}
+# QUESTAO 10 - APLICACAO PRATICA: PRECIFICACAO POR PERFIL DE RISCO
+
+# Parametros financeiros definidos pelo plano de saude
+custo_consulta <- 250  # R$ 250,00 por consulta realizada
+lucro_desejado <- 100  # R$ 100,00 de lucro medio anual por cliente
+
+# Funcao que calcula o numero esperado de consultas E[Y] e o valor anual a cobrar
+calcular_preco_anual <- function(p, lambda, custo = 250, lucro = 100) {
+  esperanca_y <- (1 - p) * lambda
+  valor_anual <- custo * esperanca_y + lucro
+  
+  c(
+    E_Y = unname(esperanca_y),
+    valor_anual = unname(valor_anual)
+  )
+}
+
+# Montagem da tabela comparativa entre os tres metodos para cada perfil
+tabela_precificacao <- do.call(rbind, lapply(perfis, function(pf) {
+  
+  # 1) Estimativas via optim() (Parte 1)
+  p_opt   <- resultados_optim[[pf]]$p
+  lam_opt <- resultados_optim[[pf]]$lambda
+  res_opt <- calcular_preco_anual(p_opt, lam_opt, custo_consulta, lucro_desejado)
+  
+  # 2) Estimativas via Algoritmo EM (Parte 2)
+  p_em   <- resultados_em[[pf]]$p
+  lam_em <- resultados_em[[pf]]$lambda
+  res_em <- calcular_preco_anual(p_em, lam_em, custo_consulta, lucro_desejado)
+  
+  # 3) Estimativas via Gibbs Sampler - mediana a posteriori (Parte 3)
+  p_gibbs   <- res[[pf]]$resumo["p", "50%"]
+  lam_gibbs <- res[[pf]]$resumo["lambda", "50%"]
+  res_gibbs <- calcular_preco_anual(p_gibbs, lam_gibbs, custo_consulta, lucro_desejado)
+  
+  # 4) Intervalo de credibilidade de 95% para o valor anual (via amostras pos-burn-in)
+  burn_in <- res[[pf]]$burn_in
+  cadeia_util <- res[[pf]]$cadeia[(burn_in + 1):nrow(res[[pf]]$cadeia), ]
+  valores_mcmc <- custo_consulta * (1 - cadeia_util[, "p"]) * cadeia_util[, "lambda"] + lucro_desejado
+  ic_valor <- quantile(valores_mcmc, probs = c(0.025, 0.975))
+  
+  # Retornar data.frame organizado com os resultados do perfil atual
+  data.frame(
+    perfil = pf,
+    metodo = c("optim() (EMV)", "Algoritmo EM (EMV)", "Gibbs Sampler (Mediana)"),
+    p_estimado = c(p_opt, p_em, p_gibbs),
+    lambda_estimado = c(lam_opt, lam_em, lam_gibbs),
+    consultas_esperadas = c(res_opt["E_Y"], res_em["E_Y"], res_gibbs["E_Y"]),
+    valor_anual = c(res_opt["valor_anual"], res_em["valor_anual"], res_gibbs["valor_anual"]),
+    ic95_inf = c(NA, NA, ic_valor[1]),
+    ic95_sup = c(NA, NA, ic_valor[2]),
+    row.names = NULL
+  )
+}))
+
+# Exibir tabela formatada
+knitr::kable(
+  tabela_precificacao,
+  digits = c(0, 0, 6, 6, 4, 2, 2, 2),
+  col.names = c(
+    "Perfil",
+    "Método",
+    "p estimado",
+    "λ estimado",
+    "E[Y]",
+    "Valor Anual (R$)",
+    "IC 95% Inf. (R$)",
+    "IC 95% Sup. (R$)"
+  ),
+  caption = "Estimativas dos parâmetros, número esperado de consultas E[Y] e valor anual cobrado (em R$) por perfil de risco e método"
+)
+```
+```{r}
+## Questão 11 - Análise Comparativa e Impacto Financeiro de Má Convergência
+
+# 1) Diferenca maxima entre os tres metodos bem convergidos por perfil
+resumo_diferencas <- tabela_precificacao %>%
+  group_by(perfil) %>%
+  summarise(
+    valor_min = min(valor_anual),
+    valor_max = max(valor_anual),
+    dif_absoluta_BRL = max(valor_anual) - min(valor_anual),
+    dif_percentual = 100 * (max(valor_anual) - min(valor_anual)) / min(valor_anual),
+    .groups = "drop"
+  )
+
+knitr::kable(
+  resumo_diferencas,
+  digits = c(0, 2, 2, 2, 4),
+  col.names = c(
+    "Perfil",
+    "Menor Valor (BRL)",
+    "Maior Valor (BRL)",
+    "Diferença Máx. (BRL)",
+    "Diferença (%)"
+  ),
+  caption = "Diferença máxima nos valores anuais calculados entre os três métodos"
+)
+
+# 2) Simulacao de impacto financeiro caso o plano utilizasse estimativas mal-convergidas
+y_baixo <- dados$visitas[dados$perfil == "baixo"]
+y_alto  <- dados$visitas[dados$perfil == "alto"]
+
+# Custo medio real observado por cliente na amostra (base de referencia)
+custo_real_baixo <- custo_consulta * mean(y_baixo)
+custo_real_alto  <- custo_consulta * mean(y_alto)
+
+# Cenario 1: optim() com parada prematura partindo de lambda alto (Perfil Baixo)
+# Gera superestimacao do risco (preco inflado -> perda de competitividade / selecao adversa)
+opt_ruim_baixo <- optim(
+  par = c(0, log(10)),
+  fn = neg_loglik_zip,
+  y = y_baixo,
+  method = "BFGS",
+  control = list(maxit = 2)
+)
+par_ruim_baixo <- transformar_parametros(opt_ruim_baixo$par)
+preco_opt_ruim_baixo <- calcular_preco_anual(
+  par_ruim_baixo["p"],
+  par_ruim_baixo["lambda"],
+  custo_consulta,
+  lucro_desejado
+)["valor_anual"]
+lucro_real_ex1 <- preco_opt_ruim_baixo - custo_real_baixo
+
+# Cenario 2: optim() com parada prematura partindo de p alto (Perfil Alto)
+# Gera subestimacao severa do risco -> prejuizo direto elevado
+opt_ruim_alto <- optim(
+  par = c(2, log(10)),
+  fn = neg_loglik_zip,
+  y = y_alto,
+  method = "BFGS",
+  control = list(maxit = 2)
+)
+par_ruim_alto <- transformar_parametros(opt_ruim_alto$par)
+preco_opt_ruim_alto <- calcular_preco_anual(
+  par_ruim_alto["p"],
+  par_ruim_alto["lambda"],
+  custo_consulta,
+  lucro_desejado
+)["valor_anual"]
+lucro_real_ex2 <- preco_opt_ruim_alto - custo_real_alto
+
+# Cenario 3: p superestimado / ma convergencia no Perfil Alto (p = 0.40, lambda = 4.80)
+preco_subestimado_alto <- calcular_preco_anual(
+  p = 0.40,
+  lambda = 4.80,
+  custo_consulta,
+  lucro_desejado
+)["valor_anual"]
+lucro_real_ex3 <- preco_subestimado_alto - custo_real_alto
+
+# Tabela consolidando os impactos financeiros dos cenarios de falha
+simulacao_falhas <- data.frame(
+  cenario = c(
+    "optim() parada prematura com λ alto (Perfil Baixo)",
+    "optim() parada prematura com p alto (Perfil Alto)",
+    "p superestimado / má convergência (Perfil Alto)"
+  ),
+  p_usado = c(par_ruim_baixo["p"], par_ruim_alto["p"], 0.40),
+  lambda_usado = c(par_ruim_baixo["lambda"], par_ruim_alto["lambda"], 4.80),
+  valor_cobrado = c(preco_opt_ruim_baixo, preco_opt_ruim_alto, preco_subestimado_alto),
+  custo_medio_real = c(custo_real_baixo, custo_real_alto, custo_real_alto),
+  lucro_esperado_meta = rep(100.00, 3),
+  lucro_medio_efetivo = c(lucro_real_ex1, lucro_real_ex2, lucro_real_ex3),
+  row.names = NULL
+)
+
+knitr::kable(
+  simulacao_falhas,
+  digits = 2,
+  col.names = c(
+    "Cenário de Má Convergência",
+    "p usado",
+    "λ usado",
+    "Preço Cobrado (BRL)",
+    "Custo Real Médio (BRL)",
+    "Lucro Meta (BRL)",
+    "Lucro Efetivo (BRL)"
+  ),
+  caption = "Impacto financeiro por cliente/ano sob estimativas mal-convergidas"
+)
+```
+
